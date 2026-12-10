@@ -48,47 +48,49 @@ export default function WordToPdfPanel({ onToast }: WordToPdfPanelProps) {
         `;
         renderBox.appendChild(styleEl);
 
-        const arrayBuffer = await f.arrayBuffer();
-        await renderAsync(arrayBuffer, renderBox, undefined, {
-            inWrapper: true, ignoreWidth: false, ignoreHeight: false,
-            ignoreFonts: false, breakPages: true, ignoreLastRenderedPageBreak: false,
-        });
-
-        await new Promise(r => setTimeout(r, 800));
-
-        const sections = renderBox.querySelectorAll('.docx-wrapper > section');
-        const elements = sections.length > 0 ? Array.from(sections) as HTMLElement[] : [renderBox];
-        const pdf = new jsPDF('p', 'mm', 'a4');
-        const pdfW = pdf.internal.pageSize.getWidth();
-        const pdfH = pdf.internal.pageSize.getHeight();
-        const SCALE = 2;
-
-        let firstPage = true;
-        for (const el of elements) {
-            const canvas = await html2canvas(el, {
-                scale: SCALE, useCORS: true, backgroundColor: '#ffffff',
-                logging: false, width: A4_W, windowWidth: A4_W,
+        try {
+            const arrayBuffer = await f.arrayBuffer();
+            await renderAsync(arrayBuffer, renderBox, undefined, {
+                inWrapper: true, ignoreWidth: false, ignoreHeight: false,
+                ignoreFonts: false, breakPages: true, ignoreLastRenderedPageBreak: false,
             });
-            const scaledPageH = A4_H * SCALE;
-            const totalPages = Math.max(1, Math.ceil(canvas.height / scaledPageH));
-            for (let p = 0; p < totalPages; p++) {
-                if (!firstPage) pdf.addPage();
-                firstPage = false;
-                const sliceH = Math.min(scaledPageH, canvas.height - p * scaledPageH);
-                const pageCanvas = document.createElement('canvas');
-                pageCanvas.width = A4_W * SCALE;
-                pageCanvas.height = scaledPageH;
-                const ctx = pageCanvas.getContext('2d')!;
-                ctx.fillStyle = '#ffffff';
-                ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-                ctx.drawImage(canvas, 0, p * scaledPageH, A4_W * SCALE, sliceH, 0, 0, A4_W * SCALE, sliceH);
-                pdf.addImage(pageCanvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, pdfW, pdfH);
-            }
-        }
 
-        document.body.removeChild(renderBox);
-        document.body.removeChild(overlay);
-        return new Uint8Array(pdf.output('arraybuffer'));
+            await document.fonts.ready;
+
+            const sections = renderBox.querySelectorAll('.docx-wrapper > section');
+            const elements = sections.length > 0 ? Array.from(sections) as HTMLElement[] : [renderBox];
+            const pdf = new jsPDF('p', 'mm', 'a4');
+            const pdfW = pdf.internal.pageSize.getWidth();
+            const pdfH = pdf.internal.pageSize.getHeight();
+            const SCALE = 2;
+
+            let firstPage = true;
+            for (const el of elements) {
+                const canvas = await html2canvas(el, {
+                    scale: SCALE, useCORS: true, backgroundColor: '#ffffff',
+                    logging: false, width: A4_W, windowWidth: A4_W,
+                });
+                const scaledPageH = A4_H * SCALE;
+                const totalPages = Math.max(1, Math.ceil(canvas.height / scaledPageH));
+                for (let p = 0; p < totalPages; p++) {
+                    if (!firstPage) pdf.addPage();
+                    firstPage = false;
+                    const sliceH = Math.min(scaledPageH, canvas.height - p * scaledPageH);
+                    const pageCanvas = document.createElement('canvas');
+                    pageCanvas.width = A4_W * SCALE;
+                    pageCanvas.height = scaledPageH;
+                    const ctx = pageCanvas.getContext('2d')!;
+                    ctx.fillStyle = '#ffffff';
+                    ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
+                    ctx.drawImage(canvas, 0, p * scaledPageH, A4_W * SCALE, sliceH, 0, 0, A4_W * SCALE, sliceH);
+                    pdf.addImage(pageCanvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, pdfW, pdfH);
+                }
+            }
+            return new Uint8Array(pdf.output('arraybuffer'));
+        } finally {
+            renderBox.remove();
+            overlay.remove();
+        }
     };
 
     const handleConvert = async () => {
@@ -98,12 +100,16 @@ export default function WordToPdfPanel({ onToast }: WordToPdfPanelProps) {
             // Try server-side (LibreOffice) first
             const formData = new FormData();
             formData.append('file', file);
-            const res = await fetch('/api/convert-word', { method: 'POST', body: formData });
+            const res = await fetch('/api/convert-word', {
+                method: 'POST',
+                body: formData,
+                signal: AbortSignal.timeout(10_000),
+            }).catch(() => undefined);
 
-            if (res.ok) {
+            if (res?.ok && res.headers.get('content-type')?.split(';')[0] === 'application/pdf') {
                 const pdfBytes = new Uint8Array(await res.arrayBuffer());
                 const pdfName = file.name.replace(/\.docx$/i, '') + '.pdf';
-                await downloadBlob(pdfBytes, pdfName);
+                downloadBlob(pdfBytes, pdfName);
                 onToast('PDF created successfully!', 'success');
                 return;
             }
@@ -111,7 +117,7 @@ export default function WordToPdfPanel({ onToast }: WordToPdfPanelProps) {
             // Fallback to client-side conversion
             const pdfBytes = await convertClientSide(file);
             const pdfName = file.name.replace(/\.docx$/i, '') + '.pdf';
-            await downloadBlob(pdfBytes, pdfName);
+            downloadBlob(pdfBytes, pdfName);
             onToast('PDF created successfully!', 'success');
         } catch (err) {
             console.error(err);

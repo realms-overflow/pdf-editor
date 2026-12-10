@@ -12,6 +12,7 @@ export default function MergePanel({ onToast }: MergePanelProps) {
     const [files, setFiles] = useState<File[]>([]);
     const [merging, setMerging] = useState(false);
     const [dragOver, setDragOver] = useState(false);
+    const draggedIndex = useRef<number | null>(null);
     const inputRef = useRef<HTMLInputElement>(null);
 
     const addFiles = (newFiles: FileList | File[]) => {
@@ -29,12 +30,14 @@ export default function MergePanel({ onToast }: MergePanelProps) {
         setFiles((prev) => prev.filter((_, i) => i !== index));
     };
 
-    const moveFile = (index: number, direction: 'up' | 'down') => {
-        const newFiles = [...files];
-        const targetIdx = direction === 'up' ? index - 1 : index + 1;
-        if (targetIdx < 0 || targetIdx >= files.length) return;
-        [newFiles[index], newFiles[targetIdx]] = [newFiles[targetIdx], newFiles[index]];
-        setFiles(newFiles);
+    const moveFile = (from: number, to: number) => {
+        setFiles((current) => {
+            if (from === to || from < 0 || from >= current.length || to < 0 || to >= current.length) return current;
+            const reordered = [...current];
+            const [file] = reordered.splice(from, 1);
+            reordered.splice(to, 0, file);
+            return reordered;
+        });
     };
 
     const handleMerge = async () => {
@@ -92,7 +95,29 @@ export default function MergePanel({ onToast }: MergePanelProps) {
                         </div>
                     )}
                     {files.map((file, idx) => (
-                        <div key={idx} className="file-item">
+                        <div
+                            key={idx}
+                            className="file-item"
+                            draggable={!merging}
+                            onDragStart={(event) => {
+                                draggedIndex.current = idx;
+                                event.dataTransfer.effectAllowed = 'move';
+                                event.dataTransfer.setData('text/plain', file.name);
+                            }}
+                            onDragOver={(event) => {
+                                if (draggedIndex.current === null) return;
+                                event.preventDefault();
+                                event.dataTransfer.dropEffect = 'move';
+                            }}
+                            onDrop={(event) => {
+                                const from = draggedIndex.current;
+                                if (from === null) return;
+                                event.preventDefault();
+                                draggedIndex.current = null;
+                                moveFile(from, idx);
+                            }}
+                            onDragEnd={() => { draggedIndex.current = null; }}
+                        >
                             <FileText size={20} className="file-item-icon" />
                             <div className="file-item-info">
                                 <div className="file-item-name">{file.name}</div>
@@ -101,7 +126,7 @@ export default function MergePanel({ onToast }: MergePanelProps) {
                             <div className="file-item-actions">
                                 <button
                                     className="btn btn-ghost btn-icon btn-sm"
-                                    onClick={() => moveFile(idx, 'up')}
+                                    onClick={() => moveFile(idx, idx - 1)}
                                     disabled={idx === 0}
                                     style={{ opacity: idx === 0 ? 0.3 : 1 }}
                                     title="Move up"

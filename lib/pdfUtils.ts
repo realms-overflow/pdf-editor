@@ -72,68 +72,18 @@ export async function removePagesFromPDF(
     return newPdf.save();
 }
 
-export async function downloadBlob(data: Uint8Array, filename: string) {
-    // Basic validation: Check for PDF header (%PDF)
-    if (data.length > 4) {
-        const header = new TextDecoder().decode(data.slice(0, 4));
-        if (header !== '%PDF') {
-            console.warn('Warning: PDF header not found. File might be corrupted.', header);
-        }
-    }
-
-    // Sanitize filename: remove special chars, keep alphanumeric, dots, dashes, underscores
-    const sanitizedBase = filename.replace(/[^a-zA-Z0-9._-]/g, '_');
-    // Ensure .pdf extension
-    const finalFilename = sanitizedBase.toLowerCase().endsWith('.pdf')
-        ? sanitizedBase
-        : `${sanitizedBase}.pdf`;
-
+export function downloadBlob(data: Uint8Array, filename: string) {
+    const blob = new Blob([new Uint8Array(data)], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = /\.pdf$/i.test(filename) ? filename : `${filename}.pdf`;
+    document.body.appendChild(link);
     try {
-        console.log('PDF Export V3: Starting Two-Step Download (Same Tab)');
-
-        // Show a toast or loading indicator if possible, but the UI should handle "Exporting..." state
-        // We will just proceed with the upload. A global spinner would be fail-safe but let's trust the button state.
-
-        // Convert Uint8Array to Base64 using FileReader
-        const base64 = await new Promise<string>((resolve) => {
-            const reader = new FileReader();
-            reader.onloadend = () => {
-                const result = reader.result as string;
-                resolve(result.split(',')[1]);
-            };
-            reader.readAsDataURL(new Blob([data as unknown as BlobPart]));
-        });
-
-        // Step 1: Upload the file to the server temp storage
-        const response = await fetch('/api/download', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-                filename: finalFilename,
-                fileData: base64
-            })
-        });
-
-        if (!response.ok) {
-            throw new Error(`Upload failed with status ${response.status}`);
-        }
-
-        const result = await response.json();
-
-        if (result.success && result.downloadUrl) {
-            // Step 2: Trigger standard browser download via GET
-            // Using assign() on the current window is 100% reliable for "attachment" downloads
-            // It will NOT navigate away from the page if the server returns Content-Disposition: attachment
-            window.location.assign(`${result.downloadUrl}&t=${Date.now()}`);
-        } else {
-            throw new Error(result.error || 'Unknown error during upload');
-        }
-
-    } catch (e) {
-        console.error('Server download failed:', e);
-        alert('Download failed. Please try again. Error: ' + (e instanceof Error ? e.message : String(e)));
+        link.click();
+    } finally {
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
     }
 }
 

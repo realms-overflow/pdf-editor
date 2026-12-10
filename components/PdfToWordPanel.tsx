@@ -2,6 +2,8 @@
 
 import React, { useState, useRef } from 'react';
 import { Upload, FileText, Loader2, FileOutput, Download } from 'lucide-react';
+import type { Worker } from 'tesseract.js';
+import { loadPdf, renderPdfPage } from '@/lib/pdfRaster';
 import { formatFileSize } from '@/lib/pdfUtils';
 
 interface PdfToWordPanelProps {
@@ -12,6 +14,7 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
     const [file, setFile] = useState<File | null>(null);
     const [converting, setConverting] = useState(false);
     const [dragOver, setDragOver] = useState(false);
+    const [ocrLanguage, setOcrLanguage] = useState('eng');
     const inputRef = useRef<HTMLInputElement>(null);
 
     const handleFile = (files: FileList | null) => {
@@ -25,79 +28,100 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
     };
 
     const convertClientSide = async (f: File): Promise<Blob> => {
-        const pdfjsLib = await import('pdfjs-dist');
-        pdfjsLib.GlobalWorkerOptions.workerSrc = '/pdf.worker.min.mjs';
+        const pdf = await loadPdf(await f.arrayBuffer());
+        let ocr: Worker | undefined;
 
-        const arrayBuffer = await f.arrayBuffer();
-        const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
+        try {
+            const { Document, Packer, Paragraph, TextRun, PageBreak } = await import('docx');
 
-        const { Document, Packer, Paragraph, TextRun, PageBreak } = await import('docx');
+            const children: InstanceType<typeof Paragraph>[] = [];
 
-        const children: InstanceType<typeof Paragraph>[] = [];
+            let hasText = false;
+            for (let i = 1; i <= pdf.numPages; i++) {
+                const page = await pdf.getPage(i);
+                const textContent = await page.getTextContent();
 
-        for (let i = 1; i <= pdf.numPages; i++) {
-            const page = await pdf.getPage(i);
-            const textContent = await page.getTextContent();
+                // Group text items by Y position (lines)
+                const lines: { y: number; items: { str: string; fontName: string; fontSize: number; bold: boolean }[] }[] = [];
 
-            // Group text items by Y position (lines)
-            const lines: { y: number; items: { str: string; fontName: string; fontSize: number; bold: boolean }[] }[] = [];
+                for (const item of textContent.items) {
+                    if (!('str' in item) || !item.str) continue;
+                    if (item.str.trim()) hasText = true;
+                    const y = Math.round(item.transform[5]);
+                    const fontSize = Math.round(item.transform[0]) || 12;
+                    const fontName = ('fontName' in item ? item.fontName : '') as string;
+                    const bold = fontName.toLowerCase().includes('bold');
 
-            for (const item of textContent.items) {
-                if (!('str' in item) || !item.str.trim()) continue;
-                const y = Math.round(item.transform[5]);
-                const fontSize = Math.round(item.transform[0]) || 12;
-                const fontName = ('fontName' in item ? item.fontName : '') as string;
-                const bold = fontName.toLowerCase().includes('bold');
-
-                let line = lines.find(l => Math.abs(l.y - y) < 3);
-                if (!line) {
-                    line = { y, items: [] };
-                    lines.push(line);
+                    let line = lines.find(l => Math.abs(l.y - y) < 3);
+                    if (!line) {
+                        line = { y, items: [] };
+                        lines.push(line);
+                    }
+                    line.items.push({ str: item.str, fontName, fontSize, bold });
                 }
-                line.items.push({ str: item.str, fontName, fontSize, bold });
+
+                if (!lines.some((line) => line.items.some((item) => item.str.trim()))) {
+                    if (!ocr) {
+                        const { createWorker } = await import('tesseract.js');
+                        ocr = await createWorker(ocrLanguage, 1, {
+                            workerPath: '/ocr/worker.min.js',
+                            corePath: '/ocr/tesseract-core-lstm.wasm.js',
+                            langPath: '/ocr',
+                            workerBlobURL: false,
+                        });
+                    }
+                    const { canvas } = await renderPdfPage(page);
+                    try {
+                        const { data } = await ocr.recognize(canvas);
+                        const text = data.text.trim();
+                        if (text) {
+                            hasText = true;
+                            for (const line of text.split(/\r?\n/)) {
+                                children.push(new Paragraph({ text: line }));
+                            }
+                        }
+                    } finally {
+                        canvas.width = canvas.height = 0;
+                    }
+                }
+
+                // Sort lines top to bottom (higher Y = higher on page in PDF coords)
+                lines.sort((a, b) => b.y - a.y);
+
+                for (const line of lines) {
+                    const runs = line.items.map(item => new TextRun({
+                        text: item.str,
+                        bold: item.bold,
+                        size: item.fontSize * 2, // docx uses half-points
+                    }));
+                    children.push(new Paragraph({ children: runs }));
+                }
+
+                // Add page break between pages (except last)
+                if (i < pdf.numPages) {
+                    children.push(new Paragraph({ children: [new PageBreak()] }));
+                }
             }
 
-            // Sort lines top to bottom (higher Y = higher on page in PDF coords)
-            lines.sort((a, b) => b.y - a.y);
-
-            for (const line of lines) {
-                const runs = line.items.map(item => new TextRun({
-                    text: item.str,
-                    bold: item.bold,
-                    size: item.fontSize * 2, // docx uses half-points
-                }));
-                children.push(new Paragraph({ children: runs }));
+            if (!hasText) {
+                throw new Error('No text was found in the PDF.');
             }
 
-            // Add page break between pages (except last)
-            if (i < pdf.numPages) {
-                children.push(new Paragraph({ children: [new PageBreak()] }));
-            }
+            const doc = new Document({
+                sections: [{ children }],
+            });
+
+            return await Packer.toBlob(doc);
+        } finally {
+            await Promise.all([pdf.destroy(), ocr?.terminate()]);
         }
-
-        const doc = new Document({
-            sections: [{ children }],
-        });
-
-        return await Packer.toBlob(doc);
     };
 
     const handleConvert = async () => {
         if (!file) return;
         setConverting(true);
         try {
-            // Try server-side (LibreOffice) first
-            const formData = new FormData();
-            formData.append('file', file);
-            const res = await fetch('/api/convert-pdf-to-word', { method: 'POST', body: formData });
-
-            let blob: Blob;
-            if (res.ok) {
-                blob = await res.blob();
-            } else {
-                // Fallback to client-side
-                blob = await convertClientSide(file);
-            }
+            const blob = await convertClientSide(file);
 
             const docxName = file.name.replace(/\.pdf$/i, '') + '.docx';
             const url = URL.createObjectURL(blob);
@@ -107,7 +131,7 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
-            URL.revokeObjectURL(url);
+            window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
             onToast('Word document created successfully!', 'success');
         } catch (err) {
             console.error(err);
@@ -150,6 +174,14 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
                     </div>
                 )}
                 <div className="panel-actions">
+                    <label>
+                        Scan language{' '}
+                        <select value={ocrLanguage} onChange={(event) => setOcrLanguage(event.target.value)} disabled={converting}>
+                            <option value="eng">English</option>
+                            <option value="tur">Türkçe</option>
+                            <option value="deu">Deutsch</option>
+                        </select>
+                    </label>
                     {file && (<button className="btn" onClick={() => setFile(null)}>Clear</button>)}
                     <button className="btn btn-primary" onClick={handleConvert} disabled={converting || !file} style={{ opacity: !file ? 0.5 : 1 }}>
                         {converting ? (

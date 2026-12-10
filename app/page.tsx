@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import dynamic from 'next/dynamic';
 import { mergePDFs, removePagesFromPDF, formatFileSize, downloadBlob } from '@/lib/pdfUtils';
+import { loadPdf, renderPdfPage } from '@/lib/pdfRaster';
 import Toolbar, { AnnotationTool } from '@/components/Toolbar';
 import MergePanel from '@/components/MergePanel';
 import RemovePagesPanel from '@/components/RemovePagesPanel';
@@ -25,6 +26,12 @@ import PdfToWordPanel from '@/components/PdfToWordPanel';
 
 const PDFViewer = dynamic(() => import('@/components/PDFViewer'), { ssr: false });
 const Sidebar = dynamic(() => import('@/components/Sidebar'), { ssr: false });
+
+declare module 'fabric' {
+  interface FabricObject {
+    isRedaction?: boolean;
+  }
+}
 
 type TabType = 'editor' | 'merge' | 'remove' | 'wordtopdf' | 'pdftoword';
 
@@ -36,6 +43,32 @@ interface Toast {
 
 interface AnnotationState {
   objects: string;
+}
+
+async function renderAnnotations(
+  content: { objects: { isRedaction?: boolean }[] },
+  width: number,
+  height: number,
+  fabric: typeof import('fabric'),
+) {
+  const overlay = new fabric.StaticCanvas(document.createElement('canvas'), {
+    width,
+    height,
+    enableRetinaScaling: false,
+  });
+  try {
+    await overlay.loadFromJSON(content);
+    for (const object of overlay.getObjects()) {
+      if (!object.isRedaction) continue;
+      object.set({ fill: '#000000', opacity: 1, visible: true });
+      overlay.bringObjectToFront(object);
+    }
+    overlay.renderAll();
+    return overlay;
+  } catch (error) {
+    await overlay.dispose();
+    throw error;
+  }
 }
 
 export default function Home() {
@@ -189,6 +222,10 @@ export default function Home() {
       const fabricModule = await import('fabric');
       if (cancelled) return;
 
+      const { FabricObject } = fabricModule;
+      if (!FabricObject.customProperties.includes('isRedaction')) {
+        FabricObject.customProperties.push('isRedaction');
+      }
       const fc = new fabricModule.Canvas(canvasEl, {
         isDrawingMode: false,
         selection: true,
@@ -515,6 +552,7 @@ export default function Home() {
           } else if (activeTool === 'redact') {
             shapeObj = new fabricModule.Rect({
               left: startX, top: startY,
+              originX: 'left', originY: 'top',
               width: 0, height: 0,
               fill: '#000000',
               stroke: 'transparent',
@@ -522,6 +560,7 @@ export default function Home() {
               selectable: false,
               evented: false,
             });
+            shapeObj.isRedaction = true;
           }
           if (shapeObj) {
             fc.add(shapeObj);
@@ -696,53 +735,61 @@ export default function Home() {
       const { PDFDocument } = await import('pdf-lib');
       const fabricModule = await import('fabric'); // Load fabric for StaticCanvas
 
-      const arrayBuffer = await file.arrayBuffer();
-      const pdfDoc = await PDFDocument.load(arrayBuffer);
-      const pages = pdfDoc.getPages();
-
-      // Save current page state to history to ensure it's included
       if (fabricCanvasRef.current) {
         const json = JSON.stringify(fabricCanvasRef.current.toJSON());
         annotationHistoryRef.current.set(currentPage, { objects: json });
       }
 
-      // Process each page
-      for (let i = 0; i < pages.length; i++) {
-        const pageNum = i + 1;
-        const historyData = annotationHistoryRef.current.get(pageNum);
-
-        if (historyData?.objects) {
-          const pdfPage = pages[i];
-          const { width, height } = pdfPage.getSize();
-
-          // Create a temporary static canvas to render the annotations
-          const tempCanvasEl = document.createElement('canvas');
-          tempCanvasEl.width = width;
-          tempCanvasEl.height = height;
-
-          const staticCanvas = new fabricModule.StaticCanvas(tempCanvasEl);
-          // Set dimensions to match the PDF page (and the stored JSON coordinates)
-          staticCanvas.setDimensions({ width, height });
-          staticCanvas.backgroundColor = 'transparent';
-
-          // Load the annotation data
-          await staticCanvas.loadFromJSON(JSON.parse(historyData.objects));
-
-          // Render to data URL
-          const currentAnnotations = staticCanvas.toDataURL({ format: 'png' } as unknown as TDataUrlOptions);
-
-          // Embed in PDF
-          const imgBytes = await fetch(currentAnnotations).then((res) => res.arrayBuffer());
-          const img = await pdfDoc.embedPng(imgBytes);
-          pdfPage.drawImage(img, { x: 0, y: 0, width, height });
-
-          // Clean up
-          staticCanvas.dispose();
-        }
+      const annotations = new Map<number, { objects: { isRedaction?: boolean }[] }>();
+      for (const [page, saved] of annotationHistoryRef.current) {
+        annotations.set(page, JSON.parse(saved.objects));
       }
+      const hasRedactions = [...annotations.values()].some((page) =>
+        page.objects.some((object) => object.isRedaction),
+      );
 
-      const pdfBytes = await pdfDoc.save();
-      downloadBlob(pdfBytes, `annotated_${file.name}`);
+      const bytes = await file.arrayBuffer();
+      const pdfDoc = hasRedactions ? await PDFDocument.create() : await PDFDocument.load(bytes);
+      const source = hasRedactions ? await loadPdf(bytes) : null;
+
+      try {
+        const pageTotal = source?.numPages ?? pdfDoc.getPageCount();
+        for (let index = 0; index < pageTotal; index++) {
+          const content = annotations.get(index + 1);
+          if (source) {
+            // A fresh PDF contains only the composited pixels, without the original content streams.
+            const { canvas, width, height } = await renderPdfPage(await source.getPage(index + 1));
+            try {
+              if (content?.objects.length) {
+                const overlay = await renderAnnotations(content, width, height, fabricModule);
+                try {
+                  canvas.getContext('2d')!.drawImage(overlay.lowerCanvasEl, 0, 0, canvas.width, canvas.height);
+                } finally {
+                  await overlay.dispose();
+                }
+              }
+              const page = pdfDoc.addPage([width, height]);
+              const image = await pdfDoc.embedPng(canvas.toDataURL('image/png'));
+              page.drawImage(image, { x: 0, y: 0, width, height });
+            } finally {
+              canvas.width = canvas.height = 0;
+            }
+          } else if (content?.objects.length) {
+            const page = pdfDoc.getPage(index);
+            const { width, height } = page.getSize();
+            const overlay = await renderAnnotations(content, width, height, fabricModule);
+            try {
+              const image = await pdfDoc.embedPng(overlay.toDataURL({ format: 'png' } as TDataUrlOptions));
+              page.drawImage(image, { x: 0, y: 0, width, height });
+            } finally {
+              await overlay.dispose();
+            }
+          }
+        }
+        downloadBlob(await pdfDoc.save(), `annotated_${file.name}`);
+      } finally {
+        await source?.destroy();
+      }
       showToast('PDF exported successfully!', 'success');
     } catch (err) {
       console.error('Export error:', err);
