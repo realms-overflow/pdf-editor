@@ -24,72 +24,130 @@ export default function WordToPdfPanel({ onToast }: WordToPdfPanelProps) {
         setFile(f);
     };
 
-    const convertClientSide = async (f: File): Promise<Uint8Array> => {
+    const renderWord = async (file: File, target: HTMLElement) => {
         const { renderAsync } = await import('docx-preview');
+        await renderAsync(await file.arrayBuffer(), target, undefined, {
+            className: 'royale-docx',
+            breakPages: true,
+            ignoreLastRenderedPageBreak: true,
+            useBase64URL: true,
+            renderAltChunks: false,
+        });
+
+        const wrapper = target.querySelector<HTMLElement>('.royale-docx-wrapper');
+        const pages = Array.from(target.querySelectorAll<HTMLElement>('.royale-docx-wrapper > section'));
+        if (!wrapper || !pages.length) throw new Error('No pages could be rendered from this Word document.');
+        Object.assign(wrapper.style, { padding: '0', margin: '0', alignItems: 'flex-start', background: 'white' });
+        for (const page of pages) {
+            Object.assign(page.style, { margin: '0', boxShadow: 'none' });
+            page.style.width ||= '210mm';
+            page.style.minHeight ||= '297mm';
+        }
+
+        await Promise.all(Array.from(target.querySelectorAll('img'), (image) => image.decode().catch(() => undefined)));
+        await target.ownerDocument.fonts.ready;
+        return pages;
+    };
+
+    const convertClientSide = async (file: File): Promise<Uint8Array> => {
         const { jsPDF } = await import('jspdf');
         const html2canvas = (await import('html2canvas')).default;
-
-        const A4_W = 794;
-        const A4_H = 1123;
-
-        const overlay = document.createElement('div');
-        overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.7);z-index:99998;display:flex;align-items:center;justify-content:center;color:#fff;font-size:18px;font-family:sans-serif;';
-        overlay.textContent = 'Converting to PDF…';
-        document.body.appendChild(overlay);
-
-        const renderBox = document.createElement('div');
-        renderBox.style.cssText = `position:fixed;left:0;top:0;width:${A4_W}px;height:100vh;overflow:auto;background:#fff;z-index:99997;`;
-        document.body.appendChild(renderBox);
-
-        const styleEl = document.createElement('style');
-        styleEl.textContent = `
-            .docx-wrapper { padding:0!important; margin:0!important; background:white!important; }
-            .docx-wrapper > section { width:${A4_W}px!important; min-height:${A4_H}px!important; margin:0!important; box-shadow:none!important; box-sizing:border-box!important; }
-        `;
-        renderBox.appendChild(styleEl);
+        const target = document.createElement('div');
+        target.style.cssText = 'position:fixed;left:0;top:0;width:max-content;z-index:-1;background:white;';
+        document.body.appendChild(target);
 
         try {
-            const arrayBuffer = await f.arrayBuffer();
-            await renderAsync(arrayBuffer, renderBox, undefined, {
-                inWrapper: true, ignoreWidth: false, ignoreHeight: false,
-                ignoreFonts: false, breakPages: true, ignoreLastRenderedPageBreak: false,
-            });
+            const pages = await renderWord(file, target);
+            let pdf: InstanceType<typeof jsPDF> | undefined;
+            for (const page of pages) {
+                const { width, minHeight } = getComputedStyle(page);
+                const pageWidth = parseFloat(width);
+                const pageHeight = parseFloat(minHeight);
+                const format = [pageWidth * 0.75, pageHeight * 0.75];
+                const orientation = pageWidth > pageHeight ? 'landscape' : 'portrait';
+                const contentHeight = Math.max(pageHeight, page.scrollHeight);
+                const scale = Math.min(2, 4096 / Math.max(pageWidth, pageHeight));
+                const pageCount = Math.max(1, Math.ceil((contentHeight - 1) / pageHeight));
 
-            await document.fonts.ready;
-
-            const sections = renderBox.querySelectorAll('.docx-wrapper > section');
-            const elements = sections.length > 0 ? Array.from(sections) as HTMLElement[] : [renderBox];
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfW = pdf.internal.pageSize.getWidth();
-            const pdfH = pdf.internal.pageSize.getHeight();
-            const SCALE = 2;
-
-            let firstPage = true;
-            for (const el of elements) {
-                const canvas = await html2canvas(el, {
-                    scale: SCALE, useCORS: true, backgroundColor: '#ffffff',
-                    logging: false, width: A4_W, windowWidth: A4_W,
-                });
-                const scaledPageH = A4_H * SCALE;
-                const totalPages = Math.max(1, Math.ceil(canvas.height / scaledPageH));
-                for (let p = 0; p < totalPages; p++) {
-                    if (!firstPage) pdf.addPage();
-                    firstPage = false;
-                    const sliceH = Math.min(scaledPageH, canvas.height - p * scaledPageH);
-                    const pageCanvas = document.createElement('canvas');
-                    pageCanvas.width = A4_W * SCALE;
-                    pageCanvas.height = scaledPageH;
-                    const ctx = pageCanvas.getContext('2d')!;
-                    ctx.fillStyle = '#ffffff';
-                    ctx.fillRect(0, 0, pageCanvas.width, pageCanvas.height);
-                    ctx.drawImage(canvas, 0, p * scaledPageH, A4_W * SCALE, sliceH, 0, 0, A4_W * SCALE, sliceH);
-                    pdf.addImage(pageCanvas.toDataURL('image/jpeg', 0.95), 'JPEG', 0, 0, pdfW, pdfH);
+                for (let index = 0; index < pageCount; index++) {
+                    const image = await html2canvas(page, {
+                        scale,
+                        width: pageWidth,
+                        height: pageHeight,
+                        y: index * pageHeight,
+                        windowWidth: Math.max(document.documentElement.clientWidth, Math.ceil(pageWidth)),
+                        backgroundColor: '#ffffff',
+                        logging: false,
+                    });
+                    try {
+                        if (pdf) pdf.addPage(format, orientation);
+                        else pdf = new jsPDF({ orientation, unit: 'pt', format });
+                        pdf.addImage(image, 'PNG', 0, 0, format[0], format[1]);
+                    } finally {
+                        image.width = image.height = 0;
+                    }
                 }
             }
+            if (!pdf) throw new Error('No PDF pages were created.');
             return new Uint8Array(pdf.output('arraybuffer'));
         } finally {
-            renderBox.remove();
-            overlay.remove();
+            target.remove();
+        }
+    };
+
+    const handlePrint = async () => {
+        if (!file) return;
+        const preview = window.open('', '_blank');
+        if (!preview) {
+            onToast('Allow pop-ups to open the print preview.', 'error');
+            return;
+        }
+        preview.opener = null;
+        setConverting(true);
+        try {
+            const printDocument = preview.document;
+            const target = printDocument.createElement('main');
+            target.textContent = 'Preparing Word document…';
+            printDocument.body.appendChild(target);
+            printDocument.title = file.name.replace(/\.docx$/i, '');
+            const pages = await renderWord(file, target);
+            const style = printDocument.createElement('style');
+            const sizes = pages.map((page, index) => {
+                const name = `royale-page-${index}`;
+                const { width, minHeight } = preview.getComputedStyle(page);
+                page.style.setProperty('page', name);
+                return `@page ${name} { size: ${width} ${minHeight}; margin: 0; }`;
+            });
+            style.textContent = `
+                @page { margin: 0; }
+                html, body { margin: 0; }
+                @media screen {
+                    body { font: 14px system-ui, sans-serif; background: #e8ebef; }
+                    .print-toolbar { position: sticky; top: 0; z-index: 1; padding: 12px 16px; background: white; }
+                    .print-toolbar button { font: inherit; padding: 8px 14px; cursor: pointer; }
+                    main > .royale-docx-wrapper { width: max-content; }
+                }
+                @media print {
+                    .print-toolbar { display: none; }
+                    section.royale-docx { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+                    section.royale-docx + section.royale-docx { break-before: page; }
+                }
+                ${sizes.join('\n')}
+            `;
+            printDocument.head.appendChild(style);
+            const toolbar = printDocument.createElement('header');
+            toolbar.className = 'print-toolbar';
+            const printButton = printDocument.createElement('button');
+            printButton.type = 'button';
+            printButton.textContent = 'Print / Save PDF';
+            printButton.addEventListener('click', () => preview.print());
+            toolbar.appendChild(printButton);
+            printDocument.body.prepend(toolbar);
+        } catch (error) {
+            preview.close();
+            onToast(error instanceof Error ? error.message : 'Could not open the print preview.', 'error');
+        } finally {
+            setConverting(false);
         }
     };
 
@@ -135,7 +193,7 @@ export default function WordToPdfPanel({ onToast }: WordToPdfPanelProps) {
                     Word to PDF
                 </h2>
                 <p className="panel-description">
-                    Convert Word documents (.docx) to PDF format.
+                    Convert Word documents (.docx) to PDF. Choose Print / Save PDF to keep text selectable.
                 </p>
                 <div
                     className={`panel-dropzone ${dragOver ? 'dragging' : ''}`}
@@ -161,6 +219,7 @@ export default function WordToPdfPanel({ onToast }: WordToPdfPanelProps) {
                 )}
                 <div className="panel-actions">
                     {file && (<button className="btn" onClick={() => setFile(null)}>Clear</button>)}
+                    <button className="btn" onClick={handlePrint} disabled={converting || !file}>Print / Save PDF</button>
                     <button className="btn btn-primary" onClick={handleConvert} disabled={converting || !file} style={{ opacity: !file ? 0.5 : 1 }}>
                         {converting ? (
                             <><Loader2 size={16} className="spin" style={{ animation: 'spin 0.6s linear infinite' }} /> Converting...</>

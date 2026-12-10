@@ -14,6 +14,7 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
     const [file, setFile] = useState<File | null>(null);
     const [converting, setConverting] = useState(false);
     const [dragOver, setDragOver] = useState(false);
+    const [preserveLayout, setPreserveLayout] = useState(false);
     const [ocrLanguage, setOcrLanguage] = useState('eng');
     const inputRef = useRef<HTMLInputElement>(null);
 
@@ -25,6 +26,55 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
             return;
         }
         setFile(f);
+    };
+
+    const convertWithLayout = async (file: File): Promise<Blob> => {
+        const {
+            Document, Packer, Paragraph, ImageRun, PageOrientation,
+            HorizontalPositionRelativeFrom, VerticalPositionRelativeFrom, TextWrappingType,
+        } = await import('docx');
+        const pdf = await loadPdf(await file.arrayBuffer());
+        const sections: ConstructorParameters<typeof Document>[0]['sections'][number][] = [];
+        try {
+            for (let index = 1; index <= pdf.numPages; index++) {
+                const { canvas, width, height } = await renderPdfPage(await pdf.getPage(index));
+                try {
+                    const blob = await new Promise<Blob>((resolve, reject) => {
+                        canvas.toBlob((image) => image ? resolve(image) : reject(new Error('Could not capture PDF page.')));
+                    });
+                    sections.push({
+                        properties: {
+                            page: {
+                                size: {
+                                    width: Math.round(Math.min(width, height) * 20),
+                                    height: Math.round(Math.max(width, height) * 20),
+                                    orientation: width > height ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+                                },
+                                margin: { top: 0, right: 0, bottom: 0, left: 0, header: 0, footer: 0 },
+                            },
+                        },
+                        children: [new Paragraph({
+                            spacing: { before: 0, after: 0 },
+                            children: [new ImageRun({
+                                type: 'png',
+                                data: new Uint8Array(await blob.arrayBuffer()),
+                                transformation: { width: width * 4 / 3, height: height * 4 / 3 },
+                                floating: {
+                                    horizontalPosition: { relative: HorizontalPositionRelativeFrom.PAGE, offset: 0 },
+                                    verticalPosition: { relative: VerticalPositionRelativeFrom.PAGE, offset: 0 },
+                                    wrap: { type: TextWrappingType.NONE },
+                                },
+                            })],
+                        })],
+                    });
+                } finally {
+                    canvas.width = canvas.height = 0;
+                }
+            }
+            return await Packer.toBlob(new Document({ sections }));
+        } finally {
+            await pdf.destroy();
+        }
     };
 
     const convertClientSide = async (f: File): Promise<Blob> => {
@@ -121,7 +171,7 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
         if (!file) return;
         setConverting(true);
         try {
-            const blob = await convertClientSide(file);
+            const blob = await (preserveLayout ? convertWithLayout(file) : convertClientSide(file));
 
             const docxName = file.name.replace(/\.pdf$/i, '') + '.docx';
             const url = URL.createObjectURL(blob);
@@ -149,7 +199,7 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
                     PDF to Word
                 </h2>
                 <p className="panel-description">
-                    Convert PDF documents to Word format (.docx).
+                    Choose editable text or keep each PDF page as an image in Word.
                 </p>
                 <div
                     className={`panel-dropzone ${dragOver ? 'dragging' : ''}`}
@@ -175,13 +225,20 @@ export default function PdfToWordPanel({ onToast }: PdfToWordPanelProps) {
                 )}
                 <div className="panel-actions">
                     <label>
+                        Output{' '}
+                        <select value={preserveLayout ? 'layout' : 'text'} onChange={(event) => setPreserveLayout(event.target.value === 'layout')} disabled={converting}>
+                            <option value="text">Editable text</option>
+                            <option value="layout">Preserve page layout as images</option>
+                        </select>
+                    </label>
+                    {!preserveLayout && <label>
                         Scan language{' '}
                         <select value={ocrLanguage} onChange={(event) => setOcrLanguage(event.target.value)} disabled={converting}>
                             <option value="eng">English</option>
                             <option value="tur">Türkçe</option>
                             <option value="deu">Deutsch</option>
                         </select>
-                    </label>
+                    </label>}
                     {file && (<button className="btn" onClick={() => setFile(null)}>Clear</button>)}
                     <button className="btn btn-primary" onClick={handleConvert} disabled={converting || !file} style={{ opacity: !file ? 0.5 : 1 }}>
                         {converting ? (
